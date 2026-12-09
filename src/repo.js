@@ -15,29 +15,45 @@ export class Repo {
       getEvent: db.prepare(`SELECT * FROM webhook_events WHERE id = ?`),
       processed: db.prepare(
         `UPDATE webhook_events
-            SET status = 'processed', last_error = NULL, next_attempt_at = NULL
+            SET status = 'processed', last_error = NULL, next_attempt_at = NULL,
+                claimed_at = NULL, claimed_by = NULL
           WHERE id = ?`
       ),
       failed: db.prepare(
         `UPDATE webhook_events
-            SET status = 'failed', attempts = ?, last_error = ?, next_attempt_at = ?
+            SET status = 'failed', attempts = ?, last_error = ?, next_attempt_at = ?,
+                claimed_at = NULL, claimed_by = NULL
           WHERE id = ?`
       ),
       dead: db.prepare(
         `UPDATE webhook_events
-            SET status = 'dead', attempts = ?, last_error = ?, next_attempt_at = NULL
+            SET status = 'dead', attempts = ?, last_error = ?, next_attempt_at = NULL,
+                claimed_at = NULL, claimed_by = NULL
           WHERE id = ?`
       ),
-      due: db.prepare(
-        `SELECT * FROM webhook_events
-          WHERE status IN ('received', 'failed')
-            AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
-          ORDER BY received_at
-          LIMIT ?`
+      /**
+       * One statement does all of it: choose a row that is due, or a row whose
+       * claim has gone stale, mark it as ours, and return it. SQLite makes the
+       * statement atomic, so two workers calling this at the same moment cannot
+       * both get the same row.
+       */
+      claim: db.prepare(
+        `UPDATE webhook_events
+            SET status = 'processing', claimed_at = ?, claimed_by = ?
+          WHERE id = (
+            SELECT id FROM webhook_events
+             WHERE (status IN ('received', 'failed')
+                    AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
+                OR (status = 'processing' AND claimed_at <= ?)
+             ORDER BY received_at, id
+             LIMIT 1
+          )
+          RETURNING *`
       ),
       reset: db.prepare(
         `UPDATE webhook_events
-            SET status = 'received', attempts = 0, last_error = NULL, next_attempt_at = NULL
+            SET status = 'received', attempts = 0, last_error = NULL, next_attempt_at = NULL,
+                claimed_at = NULL, claimed_by = NULL
           WHERE id = ?`
       ),
       insertEntry: db.prepare(
@@ -58,6 +74,14 @@ export class Repo {
       deadLetters: db.prepare(`SELECT * FROM dead_letters ORDER BY created_at DESC`),
       counts: db.prepare(
         `SELECT status, COUNT(*) AS n FROM webhook_events GROUP BY status`
+      ),
+      oldestWaiting: db.prepare(
+        `SELECT MIN(received_at) AS oldest FROM webhook_events
+          WHERE status IN ('received', 'failed', 'processing')`
+      ),
+      ledgerSum: db.prepare(
+        `SELECT kind, COUNT(*) AS n, COALESCE(SUM(amount), 0) AS total
+           FROM ledger_entries GROUP BY kind`
       )
     };
   }
@@ -83,8 +107,17 @@ export class Repo {
     this.q.dead.run(attempts, String(error), id);
   }
 
-  dueEvents(nowIso, limit = 25) {
-    return this.q.due.all(nowIso, limit);
+  /**
+   * Take one event, or return null when there is nothing to do.
+   * @param {object} input
+   * @param {string} input.owner      who is claiming it, for the log
+   * @param {string} input.nowIso     current time
+   * @param {number} [input.staleMs]  a claim older than this is taken again
+   */
+  claimNext({ owner, nowIso, staleMs = 30_000 }) {
+    const staleBefore = new Date(new Date(nowIso).getTime() - staleMs).toISOString();
+    const row = this.q.claim.get(nowIso, owner, nowIso, staleBefore);
+    return row ?? null;
   }
 
   resetEvent(id) {
@@ -126,8 +159,18 @@ export class Repo {
   }
 
   statusCounts() {
-    const out = { received: 0, processed: 0, failed: 0, dead: 0 };
+    const out = { received: 0, processing: 0, processed: 0, failed: 0, dead: 0 };
     for (const row of this.q.counts.all()) out[row.status] = row.n;
+    return out;
+  }
+
+  oldestWaiting() {
+    return this.q.oldestWaiting.get()?.oldest ?? null;
+  }
+
+  ledgerTotals() {
+    const out = {};
+    for (const row of this.q.ledgerSum.all()) out[row.kind] = { count: row.n, amount: row.total };
     return out;
   }
 }
