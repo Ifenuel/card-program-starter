@@ -30,6 +30,24 @@ export function createApp({ repo, secrets, previousSecrets = [], allowCaptureWit
 
   app.get('/health', (_req, res) => res.json({ ok: true }));
 
+  // Plain text, in the shape a scraper expects. No dependency needed.
+  app.get('/metrics', (_req, res) => {
+    const counts = repo.statusCounts();
+    const lines = [];
+    for (const [status, n] of Object.entries(counts)) {
+      lines.push(`card_events{status="${status}"} ${n}`);
+    }
+    lines.push(`card_dead_letters ${counts.dead}`);
+    for (const [kind, v] of Object.entries(repo.ledgerTotals())) {
+      lines.push(`card_ledger_rows{kind="${kind}"} ${v.count}`);
+      lines.push(`card_ledger_amount{kind="${kind}"} ${v.amount}`);
+    }
+    const oldest = repo.oldestWaiting();
+    const ageSeconds = oldest ? Math.max(0, Math.round((Date.now() - Date.parse(oldest)) / 1000)) : 0;
+    lines.push(`card_oldest_waiting_seconds ${ageSeconds}`);
+    res.type('text/plain; version=0.0.4').send(`${lines.join('\n')}\n`);
+  });
+
   // Raw body only. The signature covers the exact bytes received.
   app.post(
     '/webhooks/highnote',
@@ -118,8 +136,10 @@ export function start() {
   const worker = new RetryWorker({
     repo,
     processEvent,
-    allowCaptureWithoutAuth: process.env.ALLOW_CAPTURE_WITHOUT_AUTH === 'true'
-  }).start(1000);
+    staleMs: Number(process.env.CLAIM_STALE_MS ?? 30_000),
+    allowCaptureWithoutAuth: process.env.ALLOW_CAPTURE_WITHOUT_AUTH === 'true',
+    crashAfterLedger: process.env.CRASH_AFTER_LEDGER === '1'
+  }).start(500);
 
   const server = app.listen(port, '0.0.0.0', () => {
     console.log(`ops dashboard: http://localhost:${port}/ops`);
