@@ -50,7 +50,7 @@ I wrote a small Node service that does each of the four things, plus a page that
 npm install
 npm run seed     # 13 notifications, 4 of them meant to fail
 npm start        # http://localhost:3000/ops
-npm test         # 27 tests
+npm test         # 31 tests
 npm run bench    # the two numbers below
 npm run e2e      # 23 checks against a real server over HTTP
 ```
@@ -96,6 +96,15 @@ A reconciliation report that always says "all good" proves nothing. So the seed 
 - the ledger totals are exactly right, and a refused event wrote no row
 - `npm run reconcile` exits 0 on a clean day, 1 on a difference, and 2 when the export file is missing
 
+The worker has its own tests, because the hard part is not the retry. It is what happens when two workers want the same event, or when one dies holding it.
+
+- **Two connections, one row.** Two database connections ask for work at the same moment. They never get the same event. The claim is one `UPDATE ... RETURNING` statement, which SQLite runs as a unit.
+- **Four processes, 120 events.** Four separate Node processes share one database file and drain the queue. All 120 events are handled exactly once, 120 ledger rows exist, and the sum is exact.
+- **A dead worker.** A claim that is older than 30 seconds is taken again. Until then, nobody else may take it.
+- **A crash between the money and the ack.** A test process writes the ledger row and kills itself before marking the event done. On restart the claim is stale, the event runs again, and the ledger still has one row, because the ledger key is `(event_id, kind)`.
+
+`GET /metrics` returns the counts in the plain text a scraper expects, including the age of the oldest event that has not settled. That is the one number to alert on.
+
 ## The part I got wrong, and how I found it
 
 I read the published GraphQL schema after my first version worked. It says a payment event carries the card as `cardId`. My code was reading `paymentCard.id`. No payment event has that field, so every live event would have parked with `unmapped_card_id_path`. The tests passed, because my own mock used my wrong field name. The schema is the source of truth, not my mock.
@@ -104,9 +113,11 @@ The same schema says `Amount.value` is an integer in minor units: `1099` is $10.
 
 ## What is real, and what I could not do yet
 
-Real and running: the service, the signature check, the timestamp window, idempotency at two levels, the retry worker, the review queue, the ledger rules, reconciliation, the CSV, the page, 27 tests and 23 end-to-end checks.
+Real and running: the service, the signature check, the timestamp window, idempotency at two levels, the retry worker, the review queue, the ledger rules, reconciliation, the CSV, the page, the metrics endpoint, 31 tests and 23 end-to-end checks. Also real: several worker processes on one database, and a crash between the money write and the acknowledgement that leaves no double posting.
 
-Not done: I never had a sandbox key, so no real delivery has hit this code. The delivery adds `extensions.signatureTimestamp`; that field is in the notification docs, not in the schema type. If a field path is still wrong, the service parks the event with a name instead of writing a wrong number, so a first sandbox run shows me a list, not a mess.
+Not done: I never had a sandbox key, so no real delivery has hit this code. That is not for lack of trying. Highnote has no public sign-up for a developer: the link on their site opens a sign-in form, and a new email is refused as a wrong password. An account has to come from their team. I asked for a test account, and until one arrives I cannot confirm the live payload.
+
+The delivery adds `extensions.signatureTimestamp`; that field is in the notification docs, not in the schema type. If a field path is still wrong, the service parks the event with a name instead of writing a wrong number, so a first sandbox run shows me a list, not a mess.
 
 When I get a test key, the first job is one real authorization to one real clearing, and I will write down what the payload actually looked like.
 
@@ -116,7 +127,7 @@ I answer 200 before the work is done. That keeps the webhook target alive, but i
 
 I use SQLite. It means you can run this with one command and no database server. Every query sits in `src/repo.js`, so moving to Postgres means replacing one file.
 
-I retry inside the process. That is fine for one instance and not fine for three. The worker interface is small on purpose, so it can move to a real queue.
+I retry inside the process, not on a queue server. Several processes can share one database safely, and a claim left by a dead one is taken again, but the schedule still lives in the process. A real queue would separate that, and the worker interface is small on purpose so it can move.
 
 I refuse instead of guessing. A wrong amount in a ledger is worse than a stopped event, because the stopped event is visible and the wrong amount is not.
 
@@ -135,13 +146,14 @@ scripts/seed.js       demo data, four planted failures
 scripts/bench.js      the two numbers above
 scripts/e2e.js        23 checks over HTTP
 scripts/reconcile.js  the daily comparison
+scripts/fixtures/claim-worker.js  a second process, for the claim tests
 ```
 
 ## Next
 
-1. One sandbox delivery, to confirm the header and the field paths.
-2. Time from `git clone` to the first cleared transaction, written down.
+1. One sandbox delivery, to confirm the header and the field paths. Blocked on an account, not on code.
+2. Postgres behind `src/repo.js`, so more than one machine can run the worker.
 3. Declines, disputes, chargebacks and adjustments.
-4. Alerting on a dead letter and on any non-zero difference, so nobody has to remember the page.
+4. Alerting on a dead letter and on the age of the oldest unsettled event, so nobody has to remember the page.
 
 MIT licence.
