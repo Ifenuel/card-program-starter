@@ -35,3 +35,54 @@ if (!fs.existsSync(inputPath)) {
   console.error('Export the rows from Data Share or Reports, then run again.');
   process.exit(2);
 }
+
+let parsed;
+try {
+  parsed = JSON.parse(fs.readFileSync(inputPath, 'utf8'));
+} catch (error) {
+  console.error(`Cannot read ${inputPath}: ${error.message}`);
+  process.exit(2);
+}
+
+const provider = Array.isArray(parsed) ? parsed : parsed.rows;
+if (!Array.isArray(provider)) {
+  console.error('The file must hold an array of rows, or an object with a rows array.');
+  process.exit(2);
+}
+
+const repo = new Repo(openDb(dbPath));
+const ledger = repo.listLedger();
+
+const report = reconcile({ ledger, provider });
+
+fs.writeFileSync(outJson, JSON.stringify(report, null, 2));
+fs.writeFileSync(outCsv, toCsv(report));
+
+const { summary } = report;
+console.log(JSON.stringify(summary, null, 2));
+
+// Name every difference on stdout, so a log holds the names, not just a count.
+for (const r of report.missingInLedger) {
+  console.log(`missing_in_ledger  ${r.eventId} ${r.kind} ${r.amount} ${r.currency ?? ''}`);
+}
+for (const r of report.missingAtProvider) {
+  console.log(`missing_at_provider ${r.eventId} ${r.kind} ${r.amount} ${r.currency ?? ''}`);
+}
+for (const r of report.amountMismatch) {
+  console.log(
+    `amount_mismatch    ${r.eventId} ${r.kind} ledger=${r.ledgerAmount} provider=${r.providerAmount} difference=${r.difference}`
+  );
+}
+
+console.log(`Report: ${outJson}`);
+console.log(`CSV:    ${outCsv}`);
+
+const differences =
+  summary.missingInLedger + summary.missingAtProvider + summary.amountMismatch;
+
+if (differences > 0) {
+  console.error(`${differences} difference(s). Someone must look at these.`);
+  process.exit(1);
+}
+
+console.log('No differences.');
