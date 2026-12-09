@@ -1,0 +1,21 @@
+{
+  "name": "highnote-card-program-starter",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "A production-shaped Node.js starter for a card programme: verified webhooks, idempotent processing, retries, dead letters and ledger reconciliation.",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "seed": "node scripts/seed.js",
+    "test": "node --test",
+    "bench": "node scripts/bench.js",
+    "e2e": "node scripts/e2e.js",
+    "reconcile": "node scripts/reconcile.js"
+  },
+  "dependencies": {
+    "express": "^4.22.3"
+  }
+}
